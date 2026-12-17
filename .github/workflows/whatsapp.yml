@@ -1,0 +1,75 @@
+name: WhatsApp service
+
+on:
+  push:
+    paths: ['supabase/**', 'scripts/whatsapp-data.mjs', '.github/workflows/whatsapp.yml']
+  pull_request:
+    paths: ['supabase/**', 'scripts/whatsapp-data.mjs', '.github/workflows/whatsapp.yml']
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy to Supabase (needs the repository secrets listed in WHATSAPP.md)
+        type: boolean
+        default: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: Type check
+        working-directory: supabase/functions
+        run: deno check _shared/*.ts card/index.ts whatsapp-webhook/index.ts daily-send/index.ts
+      - name: Tests
+        working-directory: supabase/functions
+        run: deno test --allow-read --allow-env tests/
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+      DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Database tables
+        run: supabase db push --db-url "$DB_URL" --include-all
+      - name: Load the KJV text (first time only)
+        run: |
+          node scripts/whatsapp-data.mjs
+          count=$(psql "$DB_URL" -tAc "select count(*) from kjv_verses")
+          if [ "$count" -lt 31102 ]; then psql "$DB_URL" -q -v ON_ERROR_STOP=1 -f supabase/kjv-seed.sql; fi
+      - name: Function secrets
+        env:
+          WHATSAPP_TOKEN: ${{ secrets.WHATSAPP_TOKEN }}
+          WHATSAPP_PHONE_NUMBER_ID: ${{ secrets.WHATSAPP_PHONE_NUMBER_ID }}
+          WHATSAPP_APP_SECRET: ${{ secrets.WHATSAPP_APP_SECRET }}
+          WHATSAPP_VERIFY_TOKEN: ${{ secrets.WHATSAPP_VERIFY_TOKEN }}
+          CARD_SECRET: ${{ secrets.CARD_SECRET }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          for k in WHATSAPP_TOKEN WHATSAPP_PHONE_NUMBER_ID WHATSAPP_APP_SECRET WHATSAPP_VERIFY_TOKEN CARD_SECRET CRON_SECRET; do
+            printf '%s=%s\n' "$k" "${!k}" >> /tmp/fn.env
+          done
+          supabase secrets set --project-ref "$PROJECT_REF" --env-file /tmp/fn.env
+          rm /tmp/fn.env
+      - name: Deploy functions
+        run: supabase functions deploy --project-ref "$PROJECT_REF" --use-api
+      - name: Schedule the daily send (every 5 minutes)
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          sed -e "s/YOUR-PROJECT-REF/$PROJECT_REF/" -e "s/YOUR-CRON-SECRET/$CRON_SECRET/" supabase/whatsapp-cron.sql > /tmp/cron.sql
+          psql "$DB_URL" -tAc "select cron.unschedule('selah-daily-send') from cron.job where jobname = 'selah-daily-send'" 2>/dev/null || true
+          psql "$DB_URL" -q -v ON_ERROR_STOP=1 -f /tmp/cron.sql

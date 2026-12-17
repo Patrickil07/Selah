@@ -1,0 +1,12 @@
+# Supabase settings for Selah's WhatsApp service. See WHATSAPP.md.
+project_id = "selah"
+
+[functions.whatsapp-webhook]
+verify_jwt = false   # Meta calls it; requests are checked with the app secret instead
+
+[functions.daily-send]
+verify_jwt = false   # pg_cron calls it with CRON_SECRET
+
+[functions.card]
+verify_jwt = false   # WhatsApp downloads the pictures; links are signed with CARD_SECRET
+static_files = ["./functions/card/fonts/*.woff"]
